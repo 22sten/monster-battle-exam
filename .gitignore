@@ -1,0 +1,16 @@
+# Pythonのキャッシュファイル
+__pycache__/
+*.pyc
+
+# 仮想環境
+.venv/
+venv/
+
+# 将来のハイスコア・ログ保存用
+highscore.txt
+log.txt
+*_log.txt
+
+# エディタ・OS
+.vscode/
+Thumbs.db
