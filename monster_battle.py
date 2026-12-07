@@ -11,15 +11,15 @@ import unicodedata
 # range: 射程タイプ(大/小)  special: "barrel" は樽を置く必殺技
 # special_mult / crit_mult を省略したキャラは共通の倍率を使う
 MONSTERS = {
-    "アーリ": {"type": "バランス型", "range": "大", "hp": 101, "atk": 21, "df": 14, "spd": 16,
+    "アーリ": {"type": "バランス型", "range": "大", "hp": 108, "atk": 21, "df": 14, "spd": 16,
              "special_mult": 1.3},
-    "ヤスオ": {"type": "パワー型", "range": "小", "hp": 84, "atk": 26, "df": 7, "spd": 18,
+    "ヤスオ": {"type": "パワー型", "range": "小", "hp": 85, "atk": 26, "df": 7, "spd": 18,
              "crit_mult": 2.5},
-    "カサンテ": {"type": "守備型", "range": "小", "hp": 136, "atk": 16, "df": 23, "spd": 6},
-    "ガングプランク": {"type": "パワー型", "range": "小", "hp": 86, "atk": 32, "df": 6, "spd": 15,
+    "カサンテ": {"type": "守備型", "range": "小", "hp": 131, "atk": 16, "df": 23, "spd": 6},
+    "ガングプランク": {"type": "パワー型", "range": "小", "hp": 83, "atk": 32, "df": 6, "spd": 15,
                 "special": "barrel", "special_mult": 2.5},
     "タロン": {"type": "アサシン型", "range": "小", "hp": 64, "atk": 33, "df": 5, "spd": 30},
-    "シン・ジャオ": {"type": "バランス型", "range": "小", "hp": 105, "atk": 21, "df": 16, "spd": 16},
+    "シン・ジャオ": {"type": "バランス型", "range": "小", "hp": 103, "atk": 21, "df": 16, "spd": 16},
 }
 
 # 射程タイプごとの「攻撃が届く距離」と「1回の移動で動ける距離」
@@ -30,6 +30,11 @@ RANGE_TYPES = {
 MIN_DISTANCE = 1
 MAX_DISTANCE = 3
 START_DISTANCE = 3
+
+# フィールド: 両端が壁の一直線。開始時、両者の背後に BACK_SPACE マスずつ空きがある
+#   例(BACK_SPACE=1): |・Ｐ・・Ｃ・|
+BACK_SPACE = 1
+FIELD_SIZE = BACK_SPACE * 2 + START_DISTANCE + 1
 
 BARREL_REACH = 2            # 樽の爆発が届く距離
 BARREL_DELAY = 1            # 置いた次のターンの終わりに爆発
@@ -65,6 +70,8 @@ class Monster:
         self.cooldown = 0
         self.defending = False
         self.barrel = None  # 樽が爆発するまでの残りターン(置いていなければ None)
+        self.pos = 0        # フィールド上の位置(0 〜 FIELD_SIZE-1)
+        self.back = -1      # 下がる向き(-1: 左の壁へ / +1: 右の壁へ)
 
     @property
     def label(self):
@@ -80,14 +87,40 @@ class Monster:
         self.hp = max(0, self.hp - amount)
 
 
-def can_approach(distance):
-    return distance > MIN_DISTANCE
+# ===== 位置と距離 =====
+def place_fighters(player, cpu):
+    """開始位置に並べる。プレイヤーは左、CPUは右。"""
+    player.pos, player.back = BACK_SPACE, -1
+    cpu.pos, cpu.back = BACK_SPACE + START_DISTANCE, +1
 
 
-def can_retreat(distance):
-    return distance < MAX_DISTANCE
+def distance(a, b):
+    return abs(a.pos - b.pos)
 
 
+def wall_space(monster):
+    """背後の壁までの空きマス数。"""
+    return monster.pos if monster.back < 0 else FIELD_SIZE - 1 - monster.pos
+
+
+def approach_steps(me, opponent):
+    """詰めるで実際に動けるマス数。"""
+    return min(me.move, distance(me, opponent) - MIN_DISTANCE)
+
+
+def retreat_steps(me, opponent):
+    """下がるで実際に動けるマス数(壁と最大距離で止まる)。"""
+    return min(me.move, wall_space(me), MAX_DISTANCE - distance(me, opponent))
+
+
+def field_view(player, cpu):
+    cells = ["・"] * FIELD_SIZE
+    cells[player.pos] = "Ｐ"
+    cells[cpu.pos] = "Ｃ"
+    return "|" + "".join(cells) + "|"
+
+
+# ===== 表示用 =====
 def special_description(monster):
     if monster.special_kind == "barrel":
         return (f"樽を置く(次のターンの終わりに爆発・距離{BARREL_REACH}以内・"
@@ -114,6 +147,24 @@ def hp_bar(monster):
     return "■" * filled + "□" * (HP_BAR_LENGTH - filled)
 
 
+def special_status(monster):
+    if monster.barrel is not None:
+        return "樽の爆発待ち"
+    if monster.cooldown > 0:
+        return f"あと{monster.cooldown}T"
+    return "使用可"
+
+
+def display_width(text):
+    """全角文字を幅2として文字列の表示幅を数える。"""
+    return sum(2 if unicodedata.east_asian_width(ch) in "FWA" else 1 for ch in text)
+
+
+def pad(text, width):
+    return text + " " * max(0, width - display_width(text))
+
+
+# ===== 戦闘の計算 =====
 def calc_damage(attacker, defender, action, rng):
     """ダメージ量とクリティカルの有無を返す。"""
     base = max(1, attacker.atk - defender.df / 2)
@@ -135,23 +186,25 @@ def turn_order(a, b, rng):
     return (a, b) if rng.random() < 0.5 else (b, a)
 
 
-def cpu_choose_action(cpu, opponent, distance, rng):
+def cpu_choose_action(cpu, opponent, rng):
     """CPUの行動選択(簡易AI)。"""
+    d = distance(cpu, opponent)
+    can_retreat = retreat_steps(cpu, opponent) > 0
     # 相手の樽がこのターンの終わりに爆発する: 逃げ切れるなら下がる、無理なら防御
-    if opponent.barrel == 0 and distance <= BARREL_REACH:
-        if distance + cpu.move > BARREL_REACH and rng.random() < 0.5:
+    if opponent.barrel == 0 and d <= BARREL_REACH:
+        if d + retreat_steps(cpu, opponent) > BARREL_REACH and rng.random() < 0.5:
             return "retreat"
-        if distance + cpu.move <= BARREL_REACH and rng.random() < 0.4:
+        if d + retreat_steps(cpu, opponent) <= BARREL_REACH and rng.random() < 0.4:
             return "defend"
     # 樽は距離に関係なく置ける
     if cpu.special_kind == "barrel" and cpu.can_use_special() and rng.random() < 0.3:
         return "special"
-    if distance > cpu.reach:
+    if d > cpu.reach:
         return "approach" if rng.random() < 0.9 else "defend"
-    # 大射程は小射程に張り付かれたら距離を取ることがある
-    if cpu.reach == 2 and opponent.reach == 1 and distance == 1 and rng.random() < 0.4:
+    # 射程が長い側は、張り付かれたら距離を取ることがある(壁際では下がれない)
+    if cpu.reach > opponent.reach and d == 1 and can_retreat and rng.random() < 0.4:
         return "retreat"
-    if cpu.reach == 1 and rng.random() < 0.05:
+    if cpu.reach == 1 and can_retreat and rng.random() < 0.05:
         return "retreat"
     if cpu.special_kind != "barrel" and cpu.can_use_special() and rng.random() < 0.3:
         return "special"
@@ -160,6 +213,7 @@ def cpu_choose_action(cpu, opponent, distance, rng):
     return "attack"
 
 
+# ===== 入力 =====
 def ask_choice(prompt, valid):
     """有効な入力が得られるまで繰り返し尋ねる。"""
     while True:
@@ -180,9 +234,11 @@ def choose_monster():
     return names[int(choice) - 1]
 
 
-def player_choose_action(player, distance):
-    out_of_reach = "(今は届かない)" if distance > player.reach else ""
-    print(f"\n行動を選んでください。(距離 {distance} / あなたの射程 {player.reach})")
+def player_choose_action(player, cpu):
+    d = distance(player, cpu)
+    out_of_reach = "(今は届かない)" if d > player.reach else ""
+    print(f"\n行動を選んでください。(距離 {d} / あなたの射程 {player.reach} / "
+          f"背後の壁まで {wall_space(player)}マス)")
     print(f"  1. 通常攻撃{out_of_reach}")
     print("  2. 防御(このターンの被ダメージ半減)")
     valid = ["1", "2"]
@@ -196,78 +252,99 @@ def player_choose_action(player, distance):
         print(f"  3. 必殺技:{special_description(player)}{note}")
         valid.append("3")
 
-    if can_approach(distance):
-        print(f"  4. 詰める({player.move}マス)")
+    steps = approach_steps(player, cpu)
+    if steps > 0:
+        print(f"  4. 詰める({steps}マス)")
         valid.append("4")
     else:
         print("  4. 詰める(これ以上近づけない)")
-    if can_retreat(distance):
-        print(f"  5. 下がる({player.move}マス)")
+
+    steps = retreat_steps(player, cpu)
+    if steps > 0:
+        print(f"  5. 下がる({steps}マス)")
         valid.append("5")
+    elif wall_space(player) == 0:
+        print("  5. 下がる(壁際で下がれない)")
     else:
         print("  5. 下がる(これ以上離れられない)")
 
     return ACTIONS[ask_choice("番号 > ", valid)]
 
 
-def display_width(text):
-    """全角文字を幅2として文字列の表示幅を数える。"""
-    return sum(2 if unicodedata.east_asian_width(ch) in "FWA" else 1 for ch in text)
+# ===== 画面表示 =====
+def show_matchup(player, cpu):
+    """対戦開始時に両者の性能を表示する。"""
+    width = max(display_width(m.label) for m in (player, cpu))
+    for m in (player, cpu):
+        print(f"  {pad(m.label, width)}  射程{m.range_type} 攻撃:{m.atk} 防御:{m.df} "
+              f"素早さ:{m.spd}{features(MONSTERS[m.name])}")
 
 
-def pad(text, width):
-    return text + " " * max(0, width - display_width(text))
-
-
-def show_status(player, cpu, distance):
+def show_status(player, cpu, show_barrel_warning=True):
     print()
     width = max(display_width(m.label) for m in (player, cpu))
     for m in (player, cpu):
         print(f"  {pad(m.label, width)}  HP {m.hp:>3}/{m.max_hp:<3} "
-              f"[{hp_bar(m)}] 射程{m.range_type}")
-    print(f"  距離 {distance}  あなた {'ー' * distance} CPU")
+              f"[{hp_bar(m)}] 射程{m.range_type} 速{m.spd:<2} 必殺:{special_status(m)}")
+    print(f"  {field_view(player, cpu)}  距離 {distance(player, cpu)}"
+          f"  (Ｐ:あなた Ｃ:CPU)")
+    if not show_barrel_warning:
+        return
     for m in (player, cpu):
         if m.barrel == 0:
             print(f"  ※ {m.label}の樽が、このターンの終わりに爆発する!"
                   f"(距離{BARREL_REACH}以内なら巻き込まれる)")
 
 
-def move(actor, distance, step):
-    """距離を step だけ動かす(範囲外にははみ出さない)。"""
-    new = min(MAX_DISTANCE, max(MIN_DISTANCE, distance + step))
-    if new == distance:
-        print(f"{actor.label}は動こうとしたが、これ以上動けない。")
-    elif step < 0:
-        print(f"{actor.label}は距離を詰めた!(距離 {distance} → {new})")
-    else:
-        print(f"{actor.label}は下がった!(距離 {distance} → {new})")
-    return new
+# ===== 行動の処理 =====
+def approach(actor, target):
+    steps = approach_steps(actor, target)
+    if steps <= 0:
+        print(f"{actor.label}は間合いを詰めて構えた。(距離 {distance(actor, target)} のまま)")
+        return
+    before = distance(actor, target)
+    actor.pos -= actor.back * steps
+    print(f"{actor.label}は距離を詰めた!(距離 {before} → {distance(actor, target)})")
 
 
-def execute_action(actor, target, action, distance, rng):
-    """行動を処理し、処理後の距離を返す。"""
+def retreat(actor, target):
+    steps = retreat_steps(actor, target)
+    if steps <= 0:
+        if wall_space(actor) == 0:
+            print(f"{actor.label}は下がろうとしたが、壁に阻まれた!")
+        else:
+            print(f"{actor.label}は下がろうとしたが、これ以上離れられない。")
+        return
+    before = distance(actor, target)
+    actor.pos += actor.back * steps
+    wall_note = "(壁際)" if wall_space(actor) == 0 else ""
+    print(f"{actor.label}は下がった!(距離 {before} → {distance(actor, target)}){wall_note}")
+
+
+def execute_action(actor, target, action, rng):
     if action == "defend":
-        return distance  # 防御はターン開始時に処理済み
+        return  # 防御はターン開始時に処理済み
     if action == "approach":
-        return move(actor, distance, -actor.move)
+        approach(actor, target)
+        return
     if action == "retreat":
-        return move(actor, distance, actor.move)
+        retreat(actor, target)
+        return
     if action == "special" and actor.special_kind == "barrel":
         actor.cooldown = SPECIAL_COOLDOWN + 1  # このターン終了時に1減る
         actor.barrel = BARREL_DELAY
         print(f"{actor.label}は樽を置いた! 次のターンの終わりに爆発する!")
-        return distance
+        return
 
     if action == "special":
         print(f"{actor.label}の必殺技!")
-        actor.cooldown = SPECIAL_COOLDOWN + 1  # このターン終了時に1減る
+        actor.cooldown = SPECIAL_COOLDOWN + 1  # このターン終了時に1減る(空振りでも消費)
     else:
         print(f"{actor.label}の攻撃!")
-    if distance > actor.reach:
+    if distance(actor, target) > actor.reach:
         print("  しかし攻撃は届かなかった!")
-        return distance
+        return
     hit(actor, target, action, rng)
-    return distance
 
 
 def hit(attacker, target, action, rng):
@@ -280,9 +357,12 @@ def hit(attacker, target, action, rng):
     print(f"  {target.label}に {damage} のダメージ!")
 
 
-def explode_barrels(player, cpu, distance, rng):
-    """ターンの終わりに樽の爆発を処理する(防御はまだ有効)。"""
-    for owner, target in ((player, cpu), (cpu, player)):
+def explode_barrels(player, cpu, rng):
+    """ターンの終わりに樽の爆発を処理する(防御はまだ有効)。
+    両者の樽が同時に爆発する場合は、行動と同じく素早さ順(同じならランダム)。
+    """
+    first, second = turn_order(player, cpu, rng)
+    for owner, target in ((first, second), (second, first)):
         if owner.barrel is None or not owner.is_alive() or not target.is_alive():
             continue
         if owner.barrel > 0:
@@ -290,14 +370,14 @@ def explode_barrels(player, cpu, distance, rng):
             continue
         owner.barrel = None
         print(f"{owner.label}の樽が爆発した!")
-        if distance <= BARREL_REACH:
+        if distance(owner, target) <= BARREL_REACH:
             hit(owner, target, "special", rng)
         else:
             print(f"  {target.label}は爆発の範囲外に逃れた!")
 
 
-def play_turn(player, cpu, player_action, cpu_action, distance, rng):
-    """1ターンを処理し、処理後の距離を返す。"""
+def play_turn(player, cpu, player_action, cpu_action, rng):
+    """1ターンを処理する。"""
     actions = {player: player_action, cpu: cpu_action}
 
     # 防御は素早さに関係なくターンの最初に効果を発揮する
@@ -306,39 +386,41 @@ def play_turn(player, cpu, player_action, cpu_action, distance, rng):
         if m.defending:
             print(f"{m.label}は身を守っている。")
 
+    # 先攻が相手を倒したら、後攻の行動とこのターンの樽の爆発は処理しない
     first, second = turn_order(player, cpu, rng)
     for actor, target in ((first, second), (second, first)):
         if not actor.is_alive() or not target.is_alive():
             break
-        distance = execute_action(actor, target, actions[actor], distance, rng)
+        execute_action(actor, target, actions[actor], rng)
 
-    explode_barrels(player, cpu, distance, rng)
+    explode_barrels(player, cpu, rng)
 
     for m in (player, cpu):
         m.defending = False
         if m.cooldown > 0:
             m.cooldown -= 1
-    return distance
 
 
+# ===== ゲームの流れ =====
 def battle(rng):
     player = Monster(choose_monster(), "あなた")
     cpu = Monster(rng.choice(list(MONSTERS)), "CPU")
-    distance = START_DISTANCE
-    print(f"\n{player.label} VS {cpu.label}({cpu.type}・射程{cpu.range_type})")
-    print(f"距離 {distance} からバトル開始!")
+    place_fighters(player, cpu)
+    print(f"\n{player.label} VS {cpu.label}({cpu.type})")
+    show_matchup(player, cpu)
+    print(f"距離 {distance(player, cpu)} からバトル開始! 両端には壁があり、それ以上は下がれない。")
 
     turn = 1
     while player.is_alive() and cpu.is_alive():
         print(f"\n===== ターン {turn} =====")
-        show_status(player, cpu, distance)
-        player_action = player_choose_action(player, distance)
-        cpu_action = cpu_choose_action(cpu, player, distance, rng)
+        show_status(player, cpu)
+        player_action = player_choose_action(player, cpu)
+        cpu_action = cpu_choose_action(cpu, player, rng)
         print()
-        distance = play_turn(player, cpu, player_action, cpu_action, distance, rng)
+        play_turn(player, cpu, player_action, cpu_action, rng)
         turn += 1
 
-    show_status(player, cpu, distance)
+    show_status(player, cpu, show_barrel_warning=False)
     print()
     if player.is_alive():
         print(f"{cpu.label}は倒れた! あなたの勝ち!")
